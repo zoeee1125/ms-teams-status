@@ -1,19 +1,15 @@
 {
   "name": "teams-status",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "vite build && npx wrangler@4 d1 migrations apply teams-status --local && npx wrangler@4 dev",
     "build": "vite build",
-    "preview": "vite preview",
-    "deploy": "npm run build && npx wrangler pages deploy dist --project-name teams-status"
-  },
-  "dependencies": {
-    "@azure/msal-browser": "^4.0.0"
+    "test": "node --test",
+    "deploy": "npm run build && npx wrangler@4 d1 migrations apply teams-status --remote && npx wrangler@4 deploy"
   },
   "devDependencies": {
     "vite": "^6.0.0"
   }
 }
-

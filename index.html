@@ -40,7 +40,7 @@
 
       <hr />
       <h2>排程</h2>
-      <p class="hint">在指定時段自動設定狀態，時段結束後回到自動。需保持此頁面開啟。</p>
+      <p class="hint">在指定時段自動設定狀態，時段結束後回到自動。由雲端執行，不需開啟頁面。</p>
       <form id="sched-form">
         <div class="days" id="days"></div>
         <div class="row">
@@ -53,6 +53,7 @@
         </div>
       </form>
       <ul id="sched-list"></ul>
+      <button id="revoke" class="link">撤銷授權並刪除我的資料</button>
     </section>
 
     <p id="msg" role="status"></p>

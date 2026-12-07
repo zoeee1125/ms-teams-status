@@ -1,0 +1,24 @@
+{
+  "name": "teams-status",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/auth/*"],
+    "not_found_handling": "single-page-application"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "teams-status",
+      "database_id": "4bec1e1c-6bf7-4233-b6cf-9f82b39611ad",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": { "crons": ["* * * * *"] },
+  "observability": { "enabled": true },
+  "workers_dev": true,
+  // 預覽網址沒有登錄為 Entra Redirect URI，無法登入
+  "preview_urls": false
+}
