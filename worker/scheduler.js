@@ -1,4 +1,4 @@
-import { accessTokenFor, setPresence, AuthRequiredError } from "./microsoft.js";
+import { accessTokenFor, applyPresence, AuthRequiredError } from "./microsoft.js";
 import { MIN_MINUTES, toMin } from "../shared/statuses.js";
 
 const MAX_ATTEMPTS = 3; // 同一排程每天最多嘗試次數
@@ -6,6 +6,13 @@ const RETRY_MS = 5 * 60 * 1000;
 export const LEASE_MS = 2 * 60 * 1000; // 執行中斷時，租約到期後由下一次 cron 接手
 // 免費方案每次執行的 D1 查詢與對外請求各約 50 次上限；每條最多 4 次查詢、2 次請求，其餘下一分鐘處理
 export const MAX_PER_RUN = 10;
+// 時段內每 RENEW_MS 重新送出一次：使用者在手機或電腦手動改狀態時，由排程蓋回來；
+// 「可用」的 session presence 也靠它續期。
+// 下次送出時間對齊到全域的 RENEW_MS 格線（提早 RENEW_SLACK_MS 以免 cron 抖動錯過），
+// 這樣重疊的排程會在同一次 cron 一起送出，開始較晚的才能維持最後生效。
+const RENEW_MS = 2 * 60 * 1000;
+const RENEW_SLACK_MS = 15 * 1000;
+const nextRenew = (now) => (Math.floor(now / RENEW_MS) + 1) * RENEW_MS - RENEW_SLACK_MS;
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 export function localClock(tz, date = new Date()) {
@@ -22,13 +29,15 @@ export function localClock(tz, date = new Date()) {
   };
 }
 
+const due = (r) => r.renew_at <= Date.now();
+
 export const inWindow = (r, t) =>
   JSON.parse(r.days).includes(t.day) && t.min >= toMin(r.start_time) && t.min < toMin(r.end_time);
 
 // 回傳 "skipped"（未查詢資料庫）、"lost"（被別的執行者處理）或 "applied"
 async function applyRule(env, r, getToken) {
   const t = localClock(r.tz);
-  if (r.applied_date === t.today || !inWindow(r, t)) return "skipped";
+  if (!due(r) || !inWindow(r, t)) return "skipped";
   // 無條件進位：cron 不會剛好在整分執行，5 分鐘的排程才套得到（最多超過結束時間 1 分鐘內）
   const remaining = Math.ceil((toMin(r.end_time) * 60 - (t.min * 60 + t.sec)) / 60);
   if (remaining < MIN_MINUTES) return "skipped"; // 否則會超過結束時間
@@ -39,22 +48,25 @@ async function applyRule(env, r, getToken) {
   // 取得租約：同一時間只有一個執行者能送出；已刪除的排程也取不到
   // 重試條件要在這裡再檢查一次：上面讀到的資料可能已被別的執行者改過
   const claim = await env.DB.prepare(
-    `UPDATE schedules SET claimed_at = ?1 WHERE id = ?2 AND claimed_at <= ?3 AND applied_date IS NOT ?4
-     AND retry_at <= ?1 AND (fail_date IS NOT ?4 OR fail_count < ?5)`)
-    .bind(Date.now(), r.id, Date.now() - LEASE_MS, t.today, MAX_ATTEMPTS).run();
+    `UPDATE schedules SET claimed_at = ?1 WHERE id = ?2 AND claimed_at <= ?3 AND renew_at <= ?1
+     AND retry_at <= ?1 AND (fail_date IS NOT ?4 OR fail_count < ?5) AND rev = ?6`)
+    .bind(Date.now(), r.id, Date.now() - LEASE_MS, t.today, MAX_ATTEMPTS, r.rev).run();
   if (!claim.meta.changes) return "lost";
 
   try {
-    await setPresence(await getToken(r.oid), r.availability, `PT${remaining}M`);
-    await env.DB.prepare("UPDATE schedules SET applied_date = ?, claimed_at = 0 WHERE id = ?")
-      .bind(t.today, r.id).run();
+    await applyPresence(await getToken(r.oid), env, r.availability, remaining);
+    // 成功後清除失敗計數，之後的暫時性錯誤不會累積到每日上限
+    await env.DB.prepare(
+      "UPDATE schedules SET applied_date = ?, claimed_at = 0, renew_at = ?, fail_count = 0 WHERE id = ? AND rev = ?")
+      .bind(t.today, nextRenew(Date.now()), r.id, r.rev).run();
     return "applied";
   } catch (e) {
     const counted = e instanceof AuthRequiredError ? 0 : 1; // 重新授權後應立即套用
     await env.DB.prepare(
       `UPDATE schedules SET claimed_at = 0, retry_at = ?3,
-       fail_count = CASE WHEN fail_date IS ?1 THEN fail_count + ?2 ELSE ?2 END, fail_date = ?1 WHERE id = ?4`)
-      .bind(t.today, counted, counted ? Date.now() + RETRY_MS : 0, r.id).run();
+       fail_count = CASE WHEN fail_date IS ?1 THEN fail_count + ?2 ELSE ?2 END, fail_date = ?1
+       WHERE id = ?4 AND rev = ?5`)
+      .bind(t.today, counted, counted ? Date.now() + RETRY_MS : 0, r.id, r.rev).run();
     throw e;
   }
 }
@@ -66,7 +78,7 @@ function sendOrder(rows) {
   const users = new Map();
   for (const r of rows) {
     const t = localClock(r.tz);
-    if (r.applied_date === t.today || !inWindow(r, t)) continue;
+    if (!due(r) || !inWindow(r, t)) continue;
     const user = users.get(r.oid) ?? { left: Infinity, rows: [] };
     user.left = Math.min(user.left, toMin(r.end_time) - t.min);
     user.rows.push(r);

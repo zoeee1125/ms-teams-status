@@ -10,7 +10,9 @@ import { b64url } from "../worker/crypto.js";
 // 以 node:sqlite 模擬 D1
 function fakeD1() {
   const db = new DatabaseSync(":memory:");
-  db.exec(fs.readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8"));
+  for (const f of fs.readdirSync(new URL("../migrations/", import.meta.url)).sort()) {
+    db.exec(fs.readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
+  }
   const prepare = (sql, args = []) => ({
     bind: (...a) => prepare(sql, a),
     first: async () => db.prepare(sql).get(...args) ?? null,
@@ -122,7 +124,7 @@ test("排程：立即套用一次，cron 重跑與同時執行不重複", async 
   await Promise.all([runSchedules(env), runSchedules(env)]);
   assert.equal(state.graph.length, 1);
 
-  env.DB.raw.exec("UPDATE schedules SET applied_date = NULL");
+  env.DB.raw.exec("UPDATE schedules SET renew_at = 0");
   await Promise.all([runSchedules(env), runSchedules(env)]);
   assert.equal(state.graph.length, 2);
 });
@@ -307,7 +309,7 @@ test("重疊的排程：開始較晚、結束較早的最後送出", async () =>
   addRule("long", "o1", "09:00", "17:00", "Busy");
   addRule("day", "o1", "08:00", "18:00", "Available");
   await runSchedules(env);
-  assert.deepEqual(state.graph.map((g) => g.body.availability), ["Available", "Busy", "DoNotDisturb"]);
+  assert.deepEqual(state.graph.map((g) => g.body.availability).filter(Boolean), ["Available", "Busy", "DoNotDisturb"]);
 });
 
 test("跨時區：快結束的使用者不會被上限擠掉", async () => {
@@ -318,4 +320,189 @@ test("跨時區：快結束的使用者不會被上限擠掉", async () => {
   addRule("tpe", "o2", "17:00", "17:05", "Away", "Asia/Taipei");
   await runSchedules(env);
   assert.equal(state.graph[0].body.availability, "Away");
+});
+
+test("「可用」：清除偏好狀態並用 session presence，持續續期", async () => {
+  await signIn();
+  addRule("avail", "o1", "09:00", "17:00", "Available"); // NOW = 09:00:02 UTC 週一
+  await runSchedules(env);
+  assert.deepEqual(state.graph, [
+    { path: "clearUserPreferredPresence", body: {} },
+    { path: "setPresence",
+      body: { sessionId: "cid", availability: "Available", activity: "Available", expirationDuration: "PT10M" } },
+  ]);
+
+  await runSchedules(env); // 未到續期時間
+  assert.equal(state.graph.length, 2);
+
+  mock.timers.setTime(NOW.getTime() + 2 * 60_000);
+  await Promise.all([runSchedules(env), runSchedules(env)]); // 同時執行也只送一次
+  assert.equal(state.graph.length, 4);
+
+  mock.timers.setTime(NOW.getTime() + 4 * 60_000);
+  await runSchedules(env);
+  assert.equal(state.graph.length, 6);
+});
+
+test("時段內使用者手動改的狀態會被排程蓋回來", async () => {
+  await signIn();
+  addRule("busy", "o1", "09:00", "17:00", "Busy");
+  await runSchedules(env);
+  assert.deepEqual(state.graph.map((g) => g.body.availability), ["Busy"]);
+  assert.equal(state.graph[0].body.expirationDuration, "PT480M");
+
+  mock.timers.setTime(NOW.getTime() + 60_000); // 使用者在手機改狀態；還沒到下次送出
+  await runSchedules(env);
+  assert.equal(state.graph.length, 1);
+
+  mock.timers.setTime(NOW.getTime() + 2 * 60_000);
+  await runSchedules(env);
+  assert.deepEqual(state.graph.map((g) => g.body.availability), ["Busy", "Busy"]);
+  assert.equal(state.graph[1].body.expirationDuration, "PT478M"); // 不超過結束時間
+
+  mock.timers.setTime(new Date("2026-12-07T17:00:30Z").getTime()); // 時段結束後不再送
+  await runSchedules(env);
+  assert.equal(state.graph.length, 2);
+});
+
+test("重疊的排程每次都一起送出，內層維持最後生效", async () => {
+  await signIn();
+  addRule("outer", "o1", "08:00", "18:00", "Busy");
+  await runSchedules(env);
+  mock.timers.setTime(NOW.getTime() + 60_000); // 內層排程在另一個分鐘才建立
+  addRule("inner", "o1", "09:00", "10:00", "DoNotDisturb");
+  await runSchedules(env);
+  state.graph.length = 0;
+  for (const min of [2, 3, 4, 5, 6]) {
+    mock.timers.setTime(NOW.getTime() + min * 60_000);
+    await runSchedules(env);
+  }
+  const order = state.graph.map((g) => g.body.availability);
+  assert.ok(order.length >= 2);
+  for (let i = 0; i < order.length; i += 2) assert.deepEqual(order.slice(i, i + 2), ["Busy", "DoNotDisturb"]);
+});
+
+test("排程失敗：成功一次後清除失敗計數", async () => {
+  await signIn();
+  addRule("busy", "o1", "09:00", "17:00", "Busy");
+  state.graphStatus = 500;
+  await runSchedules(env);
+  assert.equal(row().fail_count, 1);
+  state.graphStatus = 200;
+  env.DB.raw.exec("UPDATE schedules SET retry_at = 0");
+  await runSchedules(env);
+  assert.equal(row().fail_count, 0);
+});
+
+test("清除手動狀態時一併清除 session presence", async () => {
+  const { cookie } = await signIn();
+  await call("/api/presence/clear", { method: "POST", cookie });
+  assert.deepEqual(state.graph.map((g) => g.path), ["clearUserPreferredPresence", "clearPresence"]);
+  assert.deepEqual(state.graph[1].body, { sessionId: "cid" });
+});
+
+test("編輯排程：改動後立即套用新狀態，只能改自己的", async () => {
+  const a = await signIn();
+  await call("/api/schedules", { method: "POST", cookie: a.cookie, body: currentRule() });
+  const [rule] = await (await call("/api/schedules", { cookie: a.cookie })).json();
+  const sent = state.graph.length;
+
+  const res = await call(`/api/schedules/${rule.id}`, {
+    method: "PUT", cookie: a.cookie, body: currentRule({ availability: "Away", start: "08:00", end: "10:00" }),
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { applied: 1, active: false });
+  assert.equal(state.graph.length, sent + 1);
+  assert.equal(state.graph.at(-1).body.availability, "Away");
+  const [edited] = await (await call("/api/schedules", { cookie: a.cookie })).json();
+  assert.deepEqual([edited.id, edited.availability, edited.start, edited.end], [rule.id, "Away", "08:00", "10:00"]);
+
+  state.oid = "o2";
+  const b = await signIn();
+  const other = await call(`/api/schedules/${rule.id}`, { method: "PUT", cookie: b.cookie, body: currentRule() });
+  assert.equal(other.status, 404);
+  assert.equal((await call(`/api/schedules/${rule.id}`, { method: "PUT", cookie: a.cookie, body: currentRule({ end: "08:01" }), origin: "https://evil.example" })).status, 403);
+  assert.equal((await call(`/api/schedules/${rule.id}`, { method: "PUT", cookie: a.cookie, body: currentRule({ end: "00:01" }) })).status, 400);
+  assert.equal((await call("/api/schedules/nope", { method: "PUT", cookie: a.cookie, body: currentRule() })).status, 404);
+});
+
+test("編輯排程：改到不含現在的時段，原狀態仍在生效時回報 active，且不重送", async () => {
+  const { cookie } = await signIn();
+  await call("/api/schedules", { method: "POST", cookie, body: currentRule() });
+  const [rule] = await (await call("/api/schedules", { cookie })).json();
+  const sent = state.graph.length;
+
+  const res = await call(`/api/schedules/${rule.id}`, {
+    method: "PUT", cookie, body: currentRule({ start: "20:00", end: "21:00" }),
+  });
+  assert.deepEqual(await res.json(), { applied: 0, active: true });
+  assert.equal(state.graph.length, sent);
+
+  // 已無生效中的狀態時不提示
+  const again = await call(`/api/schedules/${rule.id}`, { method: "PUT", cookie, body: currentRule({ start: "21:00", end: "22:00" }) });
+  assert.deepEqual(await again.json(), { applied: 0, active: false });
+});
+
+const putRule = (cookie, id, body) => call(`/api/schedules/${id}`, { method: "PUT", cookie, body });
+
+test("編輯排程：清掉失敗與重試紀錄，換時區也能立即套用", async () => {
+  const { cookie } = await signIn();
+  insertRules(1);
+  env.DB.raw.exec(`UPDATE schedules SET fail_date = '2026-12-07', fail_count = 2, retry_at = ${Date.now() + 3_600_000},
+                   renew_at = ${Date.now() + 3_600_000}`);
+  const res = await putRule(cookie, "r0", currentRule({ tz: "Asia/Taipei", start: "17:00", end: "18:00" }));
+  assert.deepEqual(await res.json(), { applied: 1, active: false });
+  const r = env.DB.raw.prepare("SELECT * FROM schedules").get();
+  assert.deepEqual([r.fail_count, r.retry_at, r.tz, r.rev], [0, 0, "Asia/Taipei", 1]);
+});
+
+test("編輯排程：執行中（租約未過期）不能改，資料維持原樣", async () => {
+  const { cookie } = await signIn();
+  insertRules(1);
+  env.DB.raw.prepare("UPDATE schedules SET claimed_at = ?").run(Date.now());
+  const res = await putRule(cookie, "r0", currentRule({ availability: "Away" }));
+  assert.equal(res.status, 409);
+  assert.equal(env.DB.raw.prepare("SELECT availability FROM schedules").get().availability, "Busy");
+});
+
+test("編輯排程：cron 用編輯前讀到的舊資料，送不出舊狀態", async () => {
+  const { cookie } = await signIn();
+  insertRules(1);
+  const stale = env.DB.raw.prepare("SELECT * FROM schedules").all();
+  await putRule(cookie, "r0", currentRule({ start: "20:00", end: "21:00" }));
+  assert.equal(state.graph.length, 0);
+  const real = env.DB;
+  env.DB = { ...real, prepare: (sql) => (sql.startsWith("SELECT s.*")
+    ? { all: async () => ({ results: stale }) } : real.prepare(sql)) };
+  await runSchedules(env);
+  assert.equal(state.graph.length, 0);
+});
+
+test("cron 送出期間排程被改過，收尾不會蓋掉新設定", async () => {
+  await signIn();
+  insertRules(1);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, o = {}) => {
+    if (o.method === "POST" && !String(url).includes("/token")) {
+      env.DB.raw.exec("UPDATE schedules SET rev = rev + 1, claimed_at = 0, renew_at = 0");
+    }
+    return realFetch(url, o);
+  };
+  try {
+    await runSchedules(env);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.equal(env.DB.raw.prepare("SELECT renew_at FROM schedules").get().renew_at, 0);
+});
+
+test("編輯排程：applied 只看這條排程自己，其他排程一起重送", async () => {
+  const { cookie } = await signIn();
+  await call("/api/schedules", { method: "POST", cookie, body: currentRule() });
+  await call("/api/schedules", { method: "POST", cookie, body: currentRule({ start: "20:00", end: "21:00" }) });
+  const future = (await (await call("/api/schedules", { cookie })).json()).find((r) => r.start === "20:00");
+  const sent = state.graph.length;
+  const res = await putRule(cookie, future.id, currentRule({ start: "21:00", end: "22:00" }));
+  assert.deepEqual(await res.json(), { applied: 0, active: false });
+  assert.equal(state.graph.length, sent + 1); // 另一條仍在時段內的排程被重送
 });

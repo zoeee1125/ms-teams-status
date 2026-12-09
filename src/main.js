@@ -78,6 +78,36 @@ const clearStatus = () => attempt("清除", async () => {
 });
 
 // ---------- 排程（由 Cloudflare Cron 執行） ----------
+let editing = null; // 正在編輯的排程；null 表示新增
+
+function setDays(days) {
+  document.querySelectorAll("#days input").forEach((box) => (box.checked = days.includes(Number(box.value))));
+}
+
+function resetForm() {
+  editing = null;
+  setDays([1, 2, 3, 4, 5]);
+  $("s-start").value = "09:00";
+  $("s-end").value = "12:00";
+  $("s-status").selectedIndex = 0;
+  $("s-submit").textContent = "新增排程";
+  $("s-cancel").hidden = true;
+  document.querySelectorAll("#sched-list li").forEach((li) => li.classList.remove("editing"));
+}
+
+function startEdit(r) {
+  editing = r;
+  setDays(r.days);
+  $("s-start").value = r.start;
+  $("s-end").value = r.end;
+  $("s-status").value = r.availability;
+  $("s-submit").textContent = "儲存修改";
+  $("s-cancel").hidden = false;
+  msg("");
+  loadSchedules().catch((e) => msg(e.message, true));
+  $("sched-form").scrollIntoView({ block: "nearest" });
+}
+
 async function loadSchedules() {
   const list = await api("/schedules");
   $("sched-list").replaceChildren(...list.map((r) => {
@@ -89,15 +119,23 @@ async function loadSchedules() {
     label.textContent = s?.label ?? r.availability;
     const zone = r.tz === TZ ? "" : `（${r.tz}）`;
     text.append(`${days} ${r.start}–${r.end}${zone} → `, label);
+    const edit = document.createElement("button");
+    edit.textContent = "編輯";
+    edit.onclick = () => startEdit(r);
     const del = document.createElement("button");
     del.textContent = "刪除";
     del.onclick = () => attempt("刪除", async () => {
       const { active } = await api(`/schedules/${r.id}`, "DELETE");
+      if (editing?.id === r.id) resetForm();
       await loadSchedules();
       msg("已刪除排程");
       if (active && confirm("這條排程正在生效中，要一併清除目前的手動狀態嗎？")) await clearStatus();
     });
-    li.append(text, del);
+    const actions = document.createElement("span");
+    actions.className = "actions";
+    actions.append(edit, del);
+    li.append(text, actions);
+    li.classList.toggle("editing", editing?.id === r.id);
     return li;
   }));
 }
@@ -140,13 +178,40 @@ function initScheduleForm() {
     if (!days.length) return msg("請至少選一天", true);
     if (toMin(end) - toMin(start) < MIN_MINUTES)
       return msg(`結束時間必須比開始時間晚至少 ${MIN_MINUTES} 分鐘（不支援跨午夜）`, true);
+    const availability = $("s-status").value;
+    if (editing) {
+      const id = editing.id;
+      const submit = $("s-submit"), cancel = $("s-cancel");
+      submit.disabled = cancel.disabled = true; // 送出期間不能切換編輯對象
+      attempt("修改", async () => {
+        let result;
+        try {
+          // 沿用原排程的時區，避免換了瀏覽器時區後時間被重新解讀
+          result = await api(`/schedules/${id}`, "PUT", { days, start, end, availability, tz: editing.tz });
+        } catch (e) {
+          // 排程已被刪除：回到新增模式並重新載入，不要卡在編輯狀態；409（執行中）則保留輸入讓使用者重試
+          if (e.status === 404) {
+            resetForm();
+            await loadSchedules().catch(() => {});
+          }
+          throw e;
+        }
+        if (editing?.id === id) resetForm();
+        msg(result.applied ? "已儲存修改並立即套用" : "已儲存修改");
+        if (result.applied) refreshSoon();
+        await loadSchedules().catch((e) => msg(`已儲存修改，但重新載入清單失敗：${e.message}`, true));
+        if (result.active && confirm("原本時段的狀態還在生效中，要清除目前的手動狀態嗎？")) await clearStatus();
+      }).finally(() => { submit.disabled = cancel.disabled = false; });
+      return;
+    }
     attempt("新增", async () => {
-      const { applied } = await api("/schedules", "POST", { days, start, end, availability: $("s-status").value, tz: TZ });
+      const { applied } = await api("/schedules", "POST", { days, start, end, availability, tz: TZ });
       await loadSchedules();
       msg(applied ? "已新增排程並立即套用" : "已新增排程");
       if (applied) refreshSoon();
     });
   };
+  $("s-cancel").onclick = resetForm;
 }
 
 async function init() {

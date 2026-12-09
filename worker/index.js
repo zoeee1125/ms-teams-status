@@ -1,6 +1,6 @@
 import { open, randomToken, seal, sha256 } from "./crypto.js";
 import {
-  AuthRequiredError, SCOPES, accessTokenFor, authority, clearPresence, getPresence,
+  AuthRequiredError, SCOPES, accessTokenFor, authority, clearPresence, clearSessionPresence, getPresence,
   idClaims, sealRefreshToken, setPresence, tokenRequest,
 } from "./microsoft.js";
 import { LEASE_MS, inWindow, localClock, runSchedules } from "./scheduler.js";
@@ -119,6 +119,10 @@ async function listSchedules(env, oid) {
   }));
 }
 
+// 新增或修改後，這位使用者的排程一起重送：同一次執行才排得出「開始較晚的最後生效」
+const makeAllDue = (env, oid) =>
+  env.DB.prepare("UPDATE schedules SET renew_at = 0 WHERE oid = ?").bind(oid).run();
+
 async function addSchedule(env, oid, r) {
   if (!isRule(r)) return fail(400, "排程格式不正確");
   const { n } = await env.DB.prepare("SELECT COUNT(*) AS n FROM schedules WHERE oid = ?").bind(oid).first();
@@ -127,8 +131,36 @@ async function addSchedule(env, oid, r) {
   await env.DB.prepare(
     "INSERT INTO schedules (id, oid, days, start_time, end_time, availability, tz) VALUES (?, ?, ?, ?, ?, ?, ?)")
     .bind(crypto.randomUUID(), oid, JSON.stringify(days), r.start, r.end, r.availability, r.tz).run();
+  await makeAllDue(env, oid);
   const applied = await runSchedules(env, oid); // 若正在時段內立即套用
   return json({ applied }, 201);
+}
+
+// 修改後重新計算：清掉失敗與重試紀錄，若正在新時段內就立即套用
+async function updateSchedule(env, oid, id, r) {
+  if (!isRule(r)) return fail(400, "排程格式不正確");
+  const old = await env.DB.prepare("SELECT * FROM schedules WHERE id = ? AND oid = ?").bind(id, oid).first();
+  if (!old) return fail(404, "找不到排程");
+  const days = [...new Set(r.days)].sort();
+  // 執行中（租約未過期）或剛被改過就不動它：否則舊設定的送出會蓋掉新設定
+  const update = await env.DB.prepare(
+    `UPDATE schedules SET days = ?, start_time = ?, end_time = ?, availability = ?, tz = ?,
+       claimed_at = 0, renew_at = 0, fail_date = NULL, fail_count = 0, retry_at = 0, rev = rev + 1
+     WHERE id = ? AND oid = ? AND rev = ? AND claimed_at <= ?`)
+    .bind(JSON.stringify(days), r.start, r.end, r.availability, r.tz, id, oid, old.rev, Date.now() - LEASE_MS)
+    .run();
+  if (!update.meta.changes) return fail(409, "排程正在執行或剛被修改，請稍後重新整理再試");
+  await makeAllDue(env, oid);
+  await runSchedules(env, oid);
+
+  // 新時段有沒有真的送出，以這條排程自己的紀錄為準
+  const now = await env.DB.prepare("SELECT renew_at FROM schedules WHERE id = ?").bind(id).first();
+  const applied = now && now.renew_at > 0 ? 1 : 0;
+  // 原時段送出的狀態還在生效，而新時段沒有接手：讓使用者決定要不要清除
+  const t = localClock(old.tz);
+  const sent = old.applied_date === t.today || old.claimed_at > Date.now() - LEASE_MS;
+  const active = sent && inWindow(old, t) && !applied;
+  return json({ applied, active });
 }
 
 async function deleteSchedule(env, oid, id) {
@@ -178,13 +210,16 @@ async function api(request, env, url) {
     return json({ ok: true });
   }
   if (route === "POST /api/presence/clear") {
-    await clearPresence(await accessTokenFor(env, oid));
+    const token = await accessTokenFor(env, oid);
+    await clearPresence(token);
+    await clearSessionPresence(token, env).catch(() => {}); // 沒有 session 時不算錯誤
     return json({ ok: true });
   }
 
   if (route === "GET /api/schedules") return json(await listSchedules(env, oid));
   if (route === "POST /api/schedules") return addSchedule(env, oid, await body());
   const match = url.pathname.match(/^\/api\/schedules\/([\w-]+)$/);
+  if (method === "PUT" && match) return updateSchedule(env, oid, match[1], await body());
   if (method === "DELETE" && match) return deleteSchedule(env, oid, match[1]);
 
   return fail(404, "not found");

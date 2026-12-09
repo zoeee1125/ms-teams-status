@@ -45,12 +45,15 @@ npx wrangler@4 login
 npm run deploy
 ```
 
-`npm run deploy` 會建置、套用 D1 migrations、上傳 Worker。
+`npm run deploy` 會建置、套用 D1 migrations（含 `0002_renew.sql`）、上傳 Worker。
 換帳號部署時，先 `npx wrangler@4 d1 create teams-status` 並更新 `wrangler.jsonc` 的 `database_id`。
 
 ## 排程
 
-- 時段重疊時，開始較晚的排程生效；它結束後 Teams 回到自動偵測，**不會**回到外層排程的狀態。建議時段不要重疊。
+- 時段內每 2 分鐘重新送出一次，所以你在手機或電腦 Teams 手動改的狀態，最多 2 分鐘內會被排程蓋回來；時段結束後才由你自己決定。網頁上手動設定的狀態同樣會被蓋掉。
+- 「可用」排程：先清除偏好狀態，再用 `setPresence`（session presence，`sessionId` 為 CLIENT_ID，每次有效 10 分鐘）保持綠燈。原因：`setUserPreferredPresence` 的「可用」等同手動選可用，Teams 用戶端鎖定或閒置時仍會改成離開。
+- session presence 能否蓋過用戶端回報的離開，需實際鎖定電腦驗證；若無效請改用「忙碌」或「請勿打擾」。
+- 時段重疊時，開始較晚的排程生效；它結束後，外層排程會在 2 分鐘內重新生效。
 - 每分鐘最多送出 10 條排程，超過的下一分鐘處理。
 - 以建立排程時瀏覽器的時區計算；時段結束後 Teams 回到自動偵測。
 - 不支援跨午夜；時段至少 5 分鐘，剩餘不足 5 分鐘時不套用。

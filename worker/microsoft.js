@@ -99,3 +99,27 @@ export function setPresence(token, availability, expirationDuration) {
     expirationDuration,
   });
 }
+
+// Teams 用戶端鎖定／閒置時會把「偏好狀態：可用」改成離開；
+// session presence 是另一條通道（sessionId = 應用程式 ID），可和用戶端的狀態一起計算，需定期續期（5 分鐘～4 小時）
+export function setSessionPresence(token, env, availability, expirationDuration) {
+  const s = STATUSES.find((x) => x.availability === availability);
+  return graph(token, "/me/presence/setPresence", {
+    sessionId: env.CLIENT_ID,
+    availability: s.availability,
+    activity: s.activity,
+    expirationDuration,
+  });
+}
+
+export const clearSessionPresence = (token, env) =>
+  graph(token, "/me/presence/clearPresence", { sessionId: env.CLIENT_ID });
+
+// 排程送出的狀態；會蓋掉使用者在其他裝置手動設定的狀態。
+// 「可用」：先清除偏好狀態（否則 Teams 用戶端鎖定時會把偏好的「可用」改成離開），再用 session presence 保持綠燈；
+// 其他狀態：直接設為偏好狀態，持續到時段結束。
+export async function applyPresence(token, env, availability, remainingMinutes) {
+  if (availability !== "Available") return setPresence(token, availability, `PT${remainingMinutes}M`);
+  await clearPresence(token);
+  return setSessionPresence(token, env, availability, `PT${Math.min(remainingMinutes, 10)}M`);
+}
