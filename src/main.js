@@ -140,6 +140,57 @@ async function loadSchedules() {
   }));
 }
 
+// ---------- 執行紀錄（排程套用結果與排程器心跳） ----------
+const timeFmt = new Intl.DateTimeFormat("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+const ago = (ms) => {
+  const m = Math.floor(ms / 60_000);
+  return m < 1 ? "不到 1 分鐘前" : m < 60 ? `${m} 分鐘前` : `${Math.floor(m / 60)} 小時前`;
+};
+
+let runsSeq = 0; // 較晚送出的請求才能更新畫面，避免舊回應覆蓋新資料
+async function loadRuns() {
+  const seq = ++runsSeq;
+  const { now, cron, runs } = await api("/runs");
+  if (seq !== runsSeq) return;
+  const age = cron === null ? Infinity : now - cron; // 兩邊都是伺服器時間
+  $("cron-status").textContent = cron === null ? "排程器尚未回報執行" : `排程器最近一次執行：${ago(age)}`;
+  $("cron-status").classList.toggle("stale", age > 3 * 60_000); // cron 每分鐘一次，超過 3 分鐘視為異常
+  $("run-list").replaceChildren(...(runs.length ? runs : [null]).map((r) => {
+    const li = document.createElement("li");
+    if (!r) {
+      li.textContent = "還沒有紀錄";
+      return li;
+    }
+    const s = STATUSES.find((x) => x.availability === r.availability);
+    const what = document.createElement("span");
+    what.append(`${timeFmt.format(r.at)} ${r.span} → `);
+    const label = document.createElement("strong");
+    label.textContent = s?.label ?? r.availability;
+    what.append(label);
+    const result = document.createElement("span");
+    result.textContent = r.ok ? "✓ 已套用" : `✗ ${r.error ?? "失敗"}`;
+    if (!r.ok) result.className = "run-fail";
+    li.append(what, result);
+    return li;
+  }));
+}
+
+// 展開時才更新；排程有變動或每 30 秒自動更新
+let runsTimer;
+const refreshRuns = () => {
+  if (!$("monitor").open) return;
+  return loadRuns().catch((e) => {
+    if (e.status === 401) clearInterval(runsTimer); // 已登出或授權失效，不必再輪詢
+    $("cron-status").textContent = `讀取執行紀錄失敗：${e.message}`;
+    $("cron-status").classList.add("stale");
+  });
+};
+function initMonitor() {
+  $("monitor").ontoggle = refreshRuns;
+  $("runs-refresh").onclick = () => attempt("重新整理", loadRuns);
+  runsTimer = setInterval(() => { if (!document.hidden) refreshRuns(); }, 30_000);
+}
+
 // 舊版把排程存在瀏覽器，登入後搬到後端一次
 async function importLocalSchedules(username) {
   const key = `teams-status:schedules:${username}`;
@@ -200,6 +251,7 @@ function initScheduleForm() {
         msg(result.applied ? "已儲存修改並立即套用" : "已儲存修改");
         if (result.applied) refreshSoon();
         await loadSchedules().catch((e) => msg(`已儲存修改，但重新載入清單失敗：${e.message}`, true));
+        refreshRuns();
         if (result.active && confirm("原本時段的狀態還在生效中，要清除目前的手動狀態嗎？")) await clearStatus();
       }).finally(() => { submit.disabled = cancel.disabled = false; });
       return;
@@ -207,6 +259,7 @@ function initScheduleForm() {
     attempt("新增", async () => {
       const { applied } = await api("/schedules", "POST", { days, start, end, availability, tz: TZ });
       await loadSchedules();
+      refreshRuns();
       msg(applied ? "已新增排程並立即套用" : "已新增排程");
       if (applied) refreshSoon();
     });
@@ -249,6 +302,7 @@ async function init() {
 
   renderButtons();
   initScheduleForm();
+  initMonitor();
   if (!me.needsLogin) {
     await importLocalSchedules(me.username);
     refreshCurrent();

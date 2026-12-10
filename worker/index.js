@@ -3,7 +3,7 @@ import {
   AuthRequiredError, SCOPES, accessTokenFor, authority, clearPresence, clearSessionPresence, getPresence,
   idClaims, sealRefreshToken, setPresence, tokenRequest,
 } from "./microsoft.js";
-import { LEASE_MS, inWindow, localClock, runSchedules } from "./scheduler.js";
+import { LEASE_MS, RUN_KEEP_MS, inWindow, localClock, pruneRuns, runSchedules } from "./scheduler.js";
 import { DURATIONS, MIN_MINUTES, STATUSES, isTime, toMin } from "../shared/statuses.js";
 
 const SESSION_DAYS = 30;
@@ -136,6 +136,19 @@ async function addSchedule(env, oid, r) {
   return json({ applied }, 201);
 }
 
+// 執行紀錄與排程器心跳（cron 最近一次執行時間）
+async function listRuns(env, oid) {
+  const { results } = await env.DB.prepare(
+    "SELECT ts, availability, span, ok, error FROM runs WHERE oid = ? AND ts > ? ORDER BY ts DESC, id DESC LIMIT 30")
+    .bind(oid, Date.now() - RUN_KEEP_MS).all();
+  const cron = await env.DB.prepare("SELECT value FROM meta WHERE name = 'last_cron'").first();
+  return {
+    now: Date.now(), // 以伺服器時間計算排程器多久沒回報，避免受瀏覽器時鐘影響
+    cron: cron?.value ?? null,
+    runs: results.map((r) => ({ at: r.ts, availability: r.availability, span: r.span, ok: !!r.ok, error: r.error })),
+  };
+}
+
 // 修改後重新計算：清掉失敗與重試紀錄，若正在新時段內就立即套用
 async function updateSchedule(env, oid, id, r) {
   if (!isRule(r)) return fail(400, "排程格式不正確");
@@ -192,7 +205,7 @@ async function api(request, env, url) {
   }
 
   if (route === "DELETE /api/account") {
-    await env.DB.batch(["schedules", "sessions", "users"].map((table) =>
+    await env.DB.batch(["schedules", "runs", "sessions", "users"].map((table) =>
       env.DB.prepare(`DELETE FROM ${table} WHERE oid = ?`).bind(oid)));
     return new Response(null, { status: 204, headers: { "Set-Cookie": setCookie(url, "session", "", 0) } });
   }
@@ -216,6 +229,7 @@ async function api(request, env, url) {
     return json({ ok: true });
   }
 
+  if (route === "GET /api/runs") return json(await listRuns(env, oid));
   if (route === "GET /api/schedules") return json(await listSchedules(env, oid));
   if (route === "POST /api/schedules") return addSchedule(env, oid, await body());
   const match = url.pathname.match(/^\/api\/schedules\/([\w-]+)$/);
@@ -242,6 +256,16 @@ export default {
   },
 
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(runSchedules(env));
+    ctx.waitUntil((async () => {
+      const startedAt = Date.now();
+      await runSchedules(env); // 失敗就不寫心跳：網頁會顯示排程器異常，而不是假裝正常
+      if (new Date(startedAt).getUTCMinutes() === 0) {
+        await pruneRuns(env).catch((e) => console.error(`prune runs: ${e.message}`));
+      }
+      // 心跳：讓網頁看得出排程器有沒有在跑；重疊的執行不會把時間寫回舊值
+      await env.DB.prepare(
+        "INSERT INTO meta (name, value) VALUES ('last_cron', ?) ON CONFLICT (name) DO UPDATE SET value = MAX(value, excluded.value)")
+        .bind(startedAt).run().catch((e) => console.error(`heartbeat: ${e.message}`));
+    })());
   },
 };

@@ -506,3 +506,167 @@ test("編輯排程：applied 只看這條排程自己，其他排程一起重送
   assert.deepEqual(await res.json(), { applied: 0, active: false });
   assert.equal(state.graph.length, sent + 1); // 另一條仍在時段內的排程被重送
 });
+
+const getRuns = async (cookie) => (await call("/api/runs", { cookie })).json();
+
+test("執行紀錄：第一次套用記一筆，每 2 分鐘的續送不記", async () => {
+  const { cookie } = await signIn();
+  await call("/api/schedules", { method: "POST", cookie, body: currentRule() });
+  mock.timers.tick(3 * 60_000);
+  await runSchedules(env);
+  assert.equal(state.graph.length, 2); // 續送有送出
+  const { runs } = await getRuns(cookie);
+  assert.equal(runs.length, 1);
+  assert.deepEqual([runs[0].ok, runs[0].availability, runs[0].span, runs[0].error], [true, "Busy", "00:00–23:59", null]);
+});
+
+test("執行紀錄：失敗要記，含錯誤原因", async () => {
+  const { cookie } = await signIn();
+  state.graphStatus = 403;
+  await call("/api/schedules", { method: "POST", cookie, body: currentRule() });
+  const { runs } = await getRuns(cookie);
+  assert.deepEqual([runs.length, runs[0].ok, runs[0].error], [1, false, "Graph 403 Forbidden"]);
+});
+
+test("排程器心跳：cron 每次執行都更新，沒有排程也一樣", async () => {
+  const { cookie } = await signIn();
+  assert.equal((await getRuns(cookie)).cron, null);
+  const pending = [];
+  await worker.scheduled({}, env, { waitUntil: (p) => pending.push(p) });
+  await Promise.all(pending);
+  assert.equal((await getRuns(cookie)).cron, NOW.getTime());
+});
+
+test("執行紀錄：只看得到自己的，過期的不顯示，每小時清除，撤銷時一併刪除", async () => {
+  const a = await signIn();
+  env.DB.raw.prepare("INSERT INTO runs (oid, ts, availability, span, ok) VALUES ('o1', ?, 'Away', '08:00–09:00', 1)")
+    .run(Date.now() - 8 * 86_400_000);
+  assert.deepEqual((await getRuns(a.cookie)).runs, []); // 查詢就排除過期的
+  const pending = [];
+  await worker.scheduled({}, env, { waitUntil: (p) => pending.push(p) }); // NOW 剛好整點
+  await Promise.all(pending);
+  assert.equal(env.DB.raw.prepare("SELECT COUNT(*) AS n FROM runs").get().n, 0);
+
+  await call("/api/schedules", { method: "POST", cookie: a.cookie, body: currentRule() });
+  state.oid = "o2";
+  const b = await signIn();
+  assert.deepEqual((await getRuns(b.cookie)).runs, []);
+
+  await call("/api/account", { method: "DELETE", cookie: a.cookie });
+  assert.equal(env.DB.raw.prepare("SELECT COUNT(*) AS n FROM runs").get().n, 0);
+  assert.equal((await call("/api/runs")).status, 401);
+});
+
+const allDays = [0, 1, 2, 3, 4, 5, 6];
+
+test("執行紀錄：隔天、編輯後、失敗後恢復，都會再記一筆", async () => {
+  const { cookie } = await signIn();
+  await call("/api/schedules", { method: "POST", cookie, body: currentRule({ days: allDays }) });
+  const [rule] = await (await call("/api/schedules", { cookie })).json();
+  const count = async () => (await getRuns(cookie)).runs.length;
+  assert.equal(await count(), 1);
+
+  mock.timers.tick(3 * 60_000);
+  await runSchedules(env); // 續送
+  assert.equal(await count(), 1);
+
+  state.graphStatus = 503; // 續送失敗
+  mock.timers.tick(3 * 60_000);
+  await runSchedules(env);
+  assert.equal(await count(), 2);
+  state.graphStatus = 200; // 重試成功：要記，畫面才不會一直停在失敗
+  mock.timers.tick(6 * 60_000);
+  await runSchedules(env);
+  const { runs } = await getRuns(cookie);
+  assert.deepEqual([runs.length, runs[0].ok], [3, true]);
+
+  await call(`/api/schedules/${rule.id}`, { method: "PUT", cookie, body: currentRule({ days: allDays }) });
+  assert.equal(await count(), 4); // 編輯後第一次
+
+  mock.timers.tick(86_400_000);
+  await runSchedules(env);
+  assert.equal(await count(), 5); // 隔天第一次
+});
+
+test("執行紀錄：授權失效每位使用者每次只記一筆；內部錯誤不外露", async () => {
+  const { cookie } = await signIn();
+  insertRules(3);
+  state.tokenError = "invalid_grant";
+  await runSchedules(env);
+  let runs = (await getRuns(cookie)).runs;
+  assert.deepEqual(runs.map((r) => r.error), ["授權已失效，請重新登入"]);
+
+  state.tokenError = null;
+  await signIn(); // 重新登入恢復
+  env.DB.raw.exec("DELETE FROM runs; UPDATE schedules SET retry_at = 0, fail_count = 0, fail_date = NULL");
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, o = {}) => {
+    if (o.method === "POST" && !String(url).includes("/token")) throw new TypeError("secret internal detail");
+    return realFetch(url, o);
+  };
+  try {
+    await runSchedules(env);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  runs = (await getRuns(cookie)).runs;
+  assert.ok(runs.length > 0 && runs.every((r) => r.error === "內部錯誤"));
+});
+
+test("排程器心跳：排程執行失敗時不更新；重疊的執行不會寫回舊時間", async () => {
+  const { cookie } = await signIn();
+  const real = env.DB;
+  env.DB = { ...real, prepare: (sql) => {
+    if (sql.startsWith("SELECT s.*")) throw new Error("D1 down");
+    return real.prepare(sql);
+  } };
+  const pending = [];
+  await worker.scheduled({}, env, { waitUntil: (p) => pending.push(p) });
+  await assert.rejects(Promise.all(pending), /D1 down/);
+  env.DB = real;
+  assert.equal((await getRuns(cookie)).cron, null);
+
+  const beat = async () => {
+    const p = [];
+    await worker.scheduled({}, env, { waitUntil: (x) => p.push(x) });
+    await Promise.all(p);
+  };
+  await beat();
+  mock.timers.tick(60_000);
+  await beat();
+  assert.equal((await getRuns(cookie)).cron, NOW.getTime() + 60_000);
+  mock.timers.setTime(NOW.getTime()); // 較早開始的執行較晚寫入
+  await beat();
+  assert.equal((await getRuns(cookie)).cron, NOW.getTime() + 60_000);
+});
+
+test("D1 查詢數：一條排程不超過 5 次，整次執行在免費額度內", async () => {
+  await signIn();
+  insertRules(1);
+  env.DB.raw.exec("UPDATE users SET access_token = NULL, access_expires = 0"); // 逼它換權杖
+  let queries = 0;
+  const real = env.DB;
+  env.DB = { ...real, prepare: (sql) => { queries++; return real.prepare(sql); } };
+  await runSchedules(env);
+  assert.ok(queries <= 6, `queries: ${queries}`); // 清單 1 + 每條最多 5
+  assert.ok(MAX_PER_RUN * 5 + 2 <= 50);
+});
+
+test("執行紀錄：授權失效後重新登入恢復，也要記一筆成功", async () => {
+  const { cookie } = await signIn();
+  await call("/api/schedules", { method: "POST", cookie, body: currentRule() });
+  mock.timers.tick(3 * 60_000);
+  state.tokenError = "invalid_grant";
+  env.DB.raw.exec("UPDATE users SET access_token = NULL, access_expires = 0"); // 逼它換權杖
+  await runSchedules(env);
+  state.tokenError = null;
+  await signIn();
+  mock.timers.tick(3 * 60_000);
+  await runSchedules(env);
+  const { runs } = await getRuns(cookie);
+  assert.deepEqual(runs.map((r) => r.ok), [true, false, true]);
+  // 恢復後的續送不再記
+  mock.timers.tick(3 * 60_000);
+  await runSchedules(env);
+  assert.equal((await getRuns(cookie)).runs.length, 3);
+});

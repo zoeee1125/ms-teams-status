@@ -37,6 +37,11 @@ h2 { font-size: 1.05rem; margin: 0 0 4px; }
 #sched-list { list-style: none; padding: 0; margin: 0; }
 #sched-list li { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-top: 1px solid #edebe9; font-size: .9rem; }
 #sched-list button { padding: 4px 10px; }
+#run-list { list-style: none; padding: 0; margin: 0 0 6px; }
+#run-list li { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-top: 1px solid #edebe9; font-size: .85rem; }
+#cron-status.stale, .run-fail { color: #a4262c; }
+#monitor { margin-top: 14px; }
+#monitor summary { cursor: pointer; font-weight: 600; }
 #sched-list .actions { display: flex; gap: 6px; }
 #sched-list li.editing { background: #f3f2f1; }
 #msg { min-height: 1.4em; margin: 14px 0 0; font-size: .9rem; color: #605e5c; }
